@@ -1,4 +1,5 @@
 <?php
+error_reporting(E_ALL & ~E_DEPRECATED);
 require __DIR__ . '/config.php';
 
 function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); }
@@ -9,10 +10,95 @@ function go($msg, $type = 'success', $examId = 0) {
     exit;
 }
 
+function isSeminarHall(string $roomName): bool {
+    return stripos($roomName, 'seminar') !== false;
+}
+
+function getRoomMetrics(string $roomName, int $count): array {
+    if (isSeminarHall($roomName)) {
+        $chairs = max(1, $count);
+        return [
+            'is_seminar'     => true,
+            'unit_label'     => 'Chairs',
+            'seats_per_unit' => 1,
+            'usable_benches' => $chairs,
+            'capacity'       => $chairs,
+        ];
+    }
+    $desks = max(1, $count);
+    $cap = min(34, $desks * 2);
+    $usableBenches = min($desks, (int)ceil($cap / 2));
+    return [
+        'is_seminar'     => false,
+        'unit_label'     => 'Desks',
+        'seats_per_unit' => 2,
+        'usable_benches' => $usableBenches,
+        'capacity'       => $cap,
+    ];
+}
+
+/**
+ * Parse a register number such as IGW23AIM001 or LIGW23AIM029 into structured parts.
+ */
+function parseRegisterNo(string $regNo): array {
+    $clean = strtoupper(trim($regNo));
+    if (preg_match('/^(L?)([A-Z]+)(\d{2})([A-Z]+)(\d+)$/', $clean, $m)) {
+        $year = (int)$m[3];
+        $dept = $m[4];
+        return [
+            'matched'    => true,
+            'is_lateral' => ($m[1] === 'L') ? 1 : 0,
+            'college'    => $m[2],
+            'year'       => $year,
+            'dept'       => $dept,
+            'roll'       => (int)$m[5],
+            'cohort'     => sprintf('%04d_%s', $year, $dept),
+            'raw'        => $clean,
+        ];
+    }
+    return [
+        'matched'    => false,
+        'is_lateral' => 0,
+        'college'    => '',
+        'year'       => PHP_INT_MAX,
+        'dept'       => $clean,
+        'roll'       => PHP_INT_MAX,
+        'cohort'     => '9999_' . $clean,
+        'raw'        => $clean,
+    ];
+}
+
+/**
+ * Sort comparator:
+ * 1. Year ascending
+ * 2. Department ascending
+ * 3. Regular (IGW = 0) first, followed immediately by Lateral Entry (LIGW = 1) of the same year & department
+ * 4. Roll number ascending
+ */
+function compareRegisterNumbers(string $regA, string $regB): int {
+    $a = parseRegisterNo($regA);
+    $b = parseRegisterNo($regB);
+
+    if ($a['matched'] && $b['matched']) {
+        if ($a['year'] !== $b['year']) {
+            return $a['year'] <=> $b['year'];
+        }
+        $deptCmp = strcmp($a['dept'], $b['dept']);
+        if ($deptCmp !== 0) {
+            return $deptCmp;
+        }
+        if ($a['is_lateral'] !== $b['is_lateral']) {
+            return $a['is_lateral'] <=> $b['is_lateral'];
+        }
+        if ($a['roll'] !== $b['roll']) {
+            return $a['roll'] <=> $b['roll'];
+        }
+    }
+    return strnatcasecmp($a['raw'], $b['raw']);
+}
+
 /**
  * Parse uploaded CSV or Excel (.xlsx) file containing Register Number and Student Name.
- * Supports headers in first row (e.g., register_no / reg_no / register number, name / student_name)
- * or plain 2-column files (Column A = Register Number, Column B = Student Name).
  */
 function parseStudentFile(array $file): array {
     if (!isset($file['tmp_name']) || $file['error'] !== UPLOAD_ERR_OK) {
@@ -25,15 +111,11 @@ function parseStudentFile(array $file): array {
     if ($ext === 'csv' || $ext === 'txt') {
         $raw = file_get_contents($file['tmp_name']);
         if ($raw === false) throw new RuntimeException('Unable to read uploaded CSV file.');
-        // Strip UTF-8 BOM if present
-        $raw = preg_replace('/^ï»¿/', '', $raw);
-        $lines = preg_split('/
-|
-|
-/', $raw);
+        $raw = preg_replace('/^\xEF\xBB\xBF/', '', $raw);
+        $lines = preg_split('/\r\n|\r|\n/', $raw);
         foreach ($lines as $line) {
             if (trim($line) === '') continue;
-            $rows[] = str_getcsv($line);
+            $rows[] = str_getcsv($line, ',', '"', '\\');
         }
     } elseif ($ext === 'xlsx') {
         if (!class_exists('ZipArchive')) {
@@ -44,7 +126,6 @@ function parseStudentFile(array $file): array {
             throw new RuntimeException('Could not open the uploaded .xlsx file.');
         }
 
-        // Load shared strings
         $sharedStrings = [];
         $ssXml = $zip->getFromName('xl/sharedStrings.xml');
         if ($ssXml !== false) {
@@ -62,7 +143,6 @@ function parseStudentFile(array $file): array {
             }
         }
 
-        // Find first worksheet
         $sheetXml = $zip->getFromName('xl/worksheets/sheet1.xml');
         if ($sheetXml === false) {
             for ($i = 0; $i < $zip->numFiles; $i++) {
@@ -123,7 +203,6 @@ function parseStudentFile(array $file): array {
         throw new RuntimeException('The uploaded file is empty.');
     }
 
-    // Detect header row & column indices
     $regCol = 0;
     $nameCol = 1;
     $startIdx = 0;
@@ -168,23 +247,20 @@ function parseStudentFile(array $file): array {
         throw new RuntimeException('No valid student rows found in the uploaded file.');
     }
 
+    usort($students, fn($a, $b) => compareRegisterNumbers($a['register_no'], $b['register_no']));
+
     return $students;
 }
 
-// Download sample CSV template
 if (isset($_GET['download_sample'])) {
     header('Content-Type: text/csv; charset=utf-8');
     header('Content-Disposition: attachment; filename="sample_students.csv"');
-    echo "register_no,student_name
-";
-    echo "REG2026001,Arjun Menon
-";
-    echo "REG2026002,Meera Nair
-";
-    echo "REG2026003,Rahul Krishnan
-";
-    echo "REG2026004,Sneha Varma
-";
+    echo "register_no,student_name\n";
+    echo "IGW23AIM001,Student One\n";
+    echo "IGW23AIM002,Student Two\n";
+    echo "IGW23AIM003,Student Three\n";
+    echo "LIGW23AIM029,Lateral Student One\n";
+    echo "IGW23EEE001,EEE Student One\n";
     exit;
 }
 
@@ -228,7 +304,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->rollBack();
             go('This subject code is already added for the selected examination, or the file data is invalid.', 'error', $examId);
         }
-        go("Subject $code added successfully with $count students.", 'success', $examId);
+        go("Subject $code added successfully with $count students (IGW followed by LIGW per Year & Dept).", 'success', $examId);
     }
 
     if ($action === 'delete_subject') {
@@ -241,15 +317,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if ($action === 'add_room') {
         $examId = (int)($_POST['exam_id'] ?? 0);
         $name = trim($_POST['room_name'] ?? '');
+        $roomType = $_POST['room_type'] ?? 'classroom';
         $desks = (int)($_POST['desk_count'] ?? 0);
-        if (!$name || $desks < 1) go('Enter a room name and a positive desk count.', 'error', $examId);
+        if ($roomType === 'seminar' && stripos($name, 'seminar') === false) {
+            $name = $name !== '' ? ($name . ' (Seminar Hall)') : 'Seminar Hall';
+        }
+        if (!$name || $desks < 1) {
+            $unitWord = isSeminarHall($name) ? 'chair' : 'desk';
+            go("Enter a room name and a positive $unitWord count.", 'error', $examId);
+        }
         try {
             $stmt = $pdo->prepare("INSERT INTO rooms (room_name, desk_count) VALUES (?, ?)");
             $stmt->execute([$name, $desks]);
         } catch (PDOException $e) {
             go('Room name already exists, or the data is invalid.', 'error', $examId);
         }
-        go('Room added successfully.', 'success', $examId);
+        $msgAdded = isSeminarHall($name)
+            ? "Seminar Hall added with $desks individual chairs (1 student per chair)."
+            : "Room added successfully ($desks desks, capacity " . min(34, $desks * 2) . ").";
+        go($msgAdded, 'success', $examId);
     }
 
     if ($action === 'delete_room') {
@@ -261,14 +347,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($action === 'generate') {
         $examId = (int)($_POST['exam_id'] ?? 0);
-        $subjectsStmt = $pdo->prepare("SELECT id, subject_code, student_count FROM subjects WHERE exam_id = ? ORDER BY student_count DESC, subject_code");
+        $subjectsStmt = $pdo->prepare("SELECT id, subject_code, student_count FROM subjects WHERE exam_id = ? ORDER BY student_count DESC, subject_code ASC");
         $subjectsStmt->execute([$examId]);
         $subjects = $subjectsStmt->fetchAll();
-        $rooms = $pdo->query("SELECT id, room_name, desk_count FROM rooms ORDER BY room_name")->fetchAll();
+        $rooms = $pdo->query("SELECT id, room_name, desk_count FROM rooms ORDER BY room_name ASC")->fetchAll();
+        usort($rooms, fn($a, $b) => strnatcasecmp($a['room_name'], $b['room_name']));
 
-        if (!$examId || !$subjects || !$rooms) go('Add at least one subject and one room before generating.', 'error', $examId);
+        if (!$examId || !$subjects || !$rooms) {
+            go('Add at least one subject and one room before generating.', 'error', $examId);
+        }
 
-        // Load student queues (ordered by student_no) per subject code
         $studentQueues = [];
         $stuStmt = $pdo->prepare("SELECT student_no, register_no, student_name FROM subject_students WHERE subject_id = ? ORDER BY student_no ASC");
         foreach ($subjects as $s) {
@@ -277,18 +365,29 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (count($list) !== (int)$s['student_count']) {
                 go("Student list count mismatch for {$s['subject_code']}. Re-upload the subject student file.", 'error', $examId);
             }
+            usort($list, fn($a, $b) => compareRegisterNumbers($a['register_no'], $b['register_no']));
+            foreach ($list as &$item) {
+                $parsed = parseRegisterNo($item['register_no']);
+                $item['cohort']     = $parsed['cohort'];
+                $item['is_lateral'] = $parsed['is_lateral'];
+            }
+            unset($item);
             $studentQueues[$s['subject_code']] = $list;
         }
 
-        // Each room can hold at most 30 students and at most two students per desk.
         $roomState = [];
         foreach ($rooms as $r) {
+            $desks = (int)$r['desk_count'];
+            $metrics = getRoomMetrics($r['room_name'], $desks);
             $roomState[$r['id']] = [
-                'id' => (int)$r['id'],
-                'name' => $r['room_name'],
-                'desks' => (int)$r['desk_count'],
-                'capacity' => min(30, (int)$r['desk_count'] * 2),
-                'benches' => []
+                'id'             => (int)$r['id'],
+                'name'           => $r['room_name'],
+                'is_seminar'     => $metrics['is_seminar'],
+                'seats_per_unit' => $metrics['seats_per_unit'],
+                'desks'          => $desks,
+                'usable_benches' => $metrics['usable_benches'],
+                'capacity'       => $metrics['capacity'],
+                'benches'        => []
             ];
         }
 
@@ -298,78 +397,195 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             go("Insufficient room capacity. Students: $totalStudents; available capacity: $totalCapacity.", 'error', $examId);
         }
 
-        // Assign one subject at a time, prioritising the subject with the largest remaining count.
-        // A bench may contain two students only when their subject codes differ.
+        $totalUsableBenches = array_sum(array_column($roomState, 'usable_benches'));
+
         $remaining = [];
-        foreach ($subjects as $s) $remaining[$s['subject_code']] = (int)$s['student_count'];
+        foreach ($subjects as $s) {
+            $remaining[$s['subject_code']] = (int)$s['student_count'];
+        }
         $studentIndices = array_fill_keys(array_keys($remaining), 0);
         $placed = 0;
-        $failure = null;
+        $benchesRemainingTotal = $totalUsableBenches;
+        $overflowWarningCount = 0;
 
-        while ($placed < $totalStudents) {
-            arsort($remaining);
-            $code = null;
-            foreach ($remaining as $candidate => $left) {
-                if ($left > 0) { $code = $candidate; break; }
-            }
-            if ($code === null) break;
+        $activeSeat1Sub = null;
+        $activeSeat2Sub = null;
 
-            $bestRoomId = null; $bestBench = null; $bestScore = -INF;
-            foreach ($roomState as $rid => $room) {
-                $occupied = 0;
-                foreach ($room['benches'] as $bench) $occupied += count($bench);
-                if ($occupied >= $room['capacity']) continue;
+        foreach ($roomState as $rid => &$room) {
+            if ($placed >= $totalStudents) break;
+            $roomOccupied = 0;
 
-                $subjectBenches = 0;
-                foreach ($room['benches'] as $bench) {
-                    foreach ($bench as $seat) if ($seat['subject'] === $code) { $subjectBenches++; break; }
+            for ($b = 0; $b < $room['usable_benches']; $b++) {
+                if ($placed >= $totalStudents || $roomOccupied >= $room['capacity']) {
+                    $benchesRemainingTotal--;
+                    continue;
                 }
-                if ($subjectBenches >= $room['desks']) continue;
 
-                $candidateBench = null;
-                foreach ($room['benches'] as $bno => $bench) {
-                    if (count($bench) === 1 && $bench[0]['subject'] !== $code) {
-                        $candidateBench = $bno; break;
+                $bench = [];
+                $prevBenchSub1 = ($b > 0 && isset($room['benches'][$b - 1][0]))
+                    ? $room['benches'][$b - 1][0]['subject']
+                    : null;
+
+                $pickSubject = function (?string $excludeSub, ?string $preferredSub = null, ?string $avoidSameSlotSub = null) use (&$remaining, &$studentQueues, &$studentIndices, &$room, &$benchesRemainingTotal): ?string {
+                    $activeCohortsInRoom = [];
+                    foreach ($room['benches'] as $existingBench) {
+                        foreach ($existingBench as $existingSeat) {
+                            $activeCohortsInRoom[$existingSeat['cohort']] = true;
+                        }
+                    }
+
+                    if ($preferredSub !== null && isset($remaining[$preferredSub]) && $remaining[$preferredSub] > 0 && $preferredSub !== $excludeSub) {
+                        $urgentOther = false;
+                        foreach ($remaining as $cand => $left) {
+                            if ($cand !== $preferredSub && $cand !== $excludeSub && $left >= $benchesRemainingTotal) {
+                                $urgentOther = true;
+                                break;
+                            }
+                        }
+                        if (!$urgentOther) {
+                            return $preferredSub;
+                        }
+                    }
+
+                    $bestSub = null;
+                    $bestScore = null;
+
+                    foreach ($remaining as $cand => $left) {
+                        if ($left <= 0 || $cand === $excludeSub) continue;
+                        $idx = $studentIndices[$cand];
+                        $nextStu = $studentQueues[$cand][$idx];
+
+                        $mustPlaceNow = ($left >= $benchesRemainingTotal) ? 1 : 0;
+                        $isSameCohortLigw = ($nextStu['is_lateral'] === 1 && isset($activeCohortsInRoom[$nextStu['cohort']])) ? 1 : 0;
+                        $matchesPreferred = ($preferredSub !== null && $cand === $preferredSub) ? 1 : 0;
+                        $diffFromPrevBench = ($avoidSameSlotSub !== null && $cand !== $avoidSameSlotSub) ? 1 : 0;
+
+                        $score = [
+                            $mustPlaceNow,
+                            $isSameCohortLigw,
+                            $matchesPreferred,
+                            $left,
+                            $diffFromPrevBench,
+                            $nextStu['cohort']
+                        ];
+
+                        if ($bestScore === null) {
+                            $bestSub = $cand;
+                            $bestScore = $score;
+                        } elseif ($score[0] !== $bestScore[0]) {
+                            if ($score[0] > $bestScore[0]) { $bestSub = $cand; $bestScore = $score; }
+                        } elseif ($score[1] !== $bestScore[1]) {
+                            if ($score[1] > $bestScore[1]) { $bestSub = $cand; $bestScore = $score; }
+                        } elseif ($score[2] !== $bestScore[2]) {
+                            if ($score[2] > $bestScore[2]) { $bestSub = $cand; $bestScore = $score; }
+                        } elseif ($score[3] !== $bestScore[3]) {
+                            if ($score[3] > $bestScore[3]) { $bestSub = $cand; $bestScore = $score; }
+                        } elseif ($score[4] !== $bestScore[4]) {
+                            if ($score[4] > $bestScore[4]) { $bestSub = $cand; $bestScore = $score; }
+                        } elseif (strcmp($score[5], $bestScore[5]) < 0) {
+                            $bestSub = $cand;
+                            $bestScore = $score;
+                        }
+                    }
+                    return $bestSub;
+                };
+
+                // Seat 1
+                $sub1 = $room['is_seminar']
+                    ? ($pickSubject($prevBenchSub1, null, null) ?? $pickSubject(null, null, null))
+                    : $pickSubject(null, $activeSeat1Sub, $prevBenchSub1);
+
+                if ($sub1 !== null) {
+                    $activeSeat1Sub = $sub1;
+                    $idx1 = $studentIndices[$sub1]++;
+                    $stuObj = $studentQueues[$sub1][$idx1];
+                    $bench[] = [
+                        'subject'      => $sub1,
+                        'student_no'   => $stuObj['student_no'],
+                        'register_no'  => $stuObj['register_no'],
+                        'student_name' => $stuObj['student_name'],
+                        'cohort'       => $stuObj['cohort']
+                    ];
+                    $remaining[$sub1]--;
+                    $placed++;
+                    $roomOccupied++;
+                }
+
+                // Seat 2
+                if (!$room['is_seminar'] && $placed < $totalStudents && $roomOccupied < $room['capacity'] && $sub1 !== null) {
+                    $sub2 = $pickSubject($sub1, $activeSeat2Sub, null);
+                    if ($sub2 !== null) {
+                        $activeSeat2Sub = $sub2;
+                        $idx2 = $studentIndices[$sub2]++;
+                        $stuObj = $studentQueues[$sub2][$idx2];
+                        $bench[] = [
+                            'subject'      => $sub2,
+                            'student_no'   => $stuObj['student_no'],
+                            'register_no'  => $stuObj['register_no'],
+                            'student_name' => $stuObj['student_name'],
+                            'cohort'       => $stuObj['cohort']
+                        ];
+                        $remaining[$sub2]--;
+                        $placed++;
+                        $roomOccupied++;
                     }
                 }
-                if ($candidateBench === null) {
-                    if (count($room['benches']) < $room['desks']) {
-                        $candidateBench = count($room['benches']);
+
+                if (!empty($bench)) {
+                    $room['benches'][$b] = $bench;
+                }
+                $benchesRemainingTotal--;
+            }
+        }
+        unset($room);
+
+        // Pass 2: Overflow seats
+        if ($placed < $totalStudents) {
+            foreach ($roomState as $rid => &$room) {
+                if ($placed >= $totalStudents) break;
+                if ($room['is_seminar']) continue;
+
+                $roomOccupied = 0;
+                foreach ($room['benches'] as $existingBench) {
+                    $roomOccupied += count($existingBench);
+                }
+
+                for ($b = 0; $b < $room['usable_benches']; $b++) {
+                    if ($placed >= $totalStudents || $roomOccupied >= $room['capacity']) break;
+                    $currentCount = isset($room['benches'][$b]) ? count($room['benches'][$b]) : 0;
+                    if ($currentCount >= 2) continue;
+
+                    $pickAny = null;
+                    $maxLeft = 0;
+                    foreach ($remaining as $cand => $left) {
+                        if ($left > $maxLeft) {
+                            $maxLeft = $left;
+                            $pickAny = $cand;
+                        }
+                    }
+                    if ($pickAny !== null) {
+                        $idxAny = $studentIndices[$pickAny]++;
+                        $stuObj = $studentQueues[$pickAny][$idxAny];
+                        $room['benches'][$b][] = [
+                            'subject'      => $pickAny,
+                            'student_no'   => $stuObj['student_no'],
+                            'register_no'  => $stuObj['register_no'],
+                            'student_name' => $stuObj['student_name'],
+                            'cohort'       => $stuObj['cohort']
+                        ];
+                        $remaining[$pickAny]--;
+                        $placed++;
+                        $roomOccupied++;
+                        $overflowWarningCount++;
                     }
                 }
-                if ($candidateBench === null) continue;
-
-                $free = $room['capacity'] - $occupied;
-                $score = $free * 100 - $subjectBenches * 10 + (isset($room['benches'][$candidateBench]) ? 5 : 0);
-                if ($score > $bestScore) {
-                    $bestScore = $score; $bestRoomId = $rid; $bestBench = $candidateBench;
-                }
             }
-
-            if ($bestRoomId === null) {
-                $failure = "Could not place all students without seating two students of the same subject on one bench. " .
-                    "Placed $placed of $totalStudents. Add more rooms/desks or review subject counts.";
-                break;
-            }
-
-            if (!isset($roomState[$bestRoomId]['benches'][$bestBench])) {
-                $roomState[$bestRoomId]['benches'][$bestBench] = [];
-            }
-            $idx = $studentIndices[$code];
-            $stuObj = $studentQueues[$code][$idx];
-            $studentIndices[$code]++;
-
-            $roomState[$bestRoomId]['benches'][$bestBench][] = [
-                'subject' => $code,
-                'student_no' => $stuObj['student_no'],
-                'register_no' => $stuObj['register_no'],
-                'student_name' => $stuObj['student_name']
-            ];
-            $remaining[$code]--;
-            $placed++;
+            unset($room);
         }
 
-        if ($failure) go($failure, 'error', $examId);
+        if ($placed < $totalStudents) {
+            go("Could not seat all students in room order without placing the same subject together. Placed $placed of $totalStudents. Add more rooms/chairs so same-subject students stay separated.", 'error', $examId);
+        }
 
         $pdo->beginTransaction();
         try {
@@ -397,36 +613,65 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->rollBack();
             go('Could not save seating arrangement: ' . $e->getMessage(), 'error', $examId);
         }
-        go("Seating arrangement generated successfully for $placed students.", 'success', $examId);
+        $doneMsg = $overflowWarningCount > 0
+            ? "Seating arrangement generated for all $placed students in room order (note: $overflowWarningCount excess students of the largest subject had to share benches because the subject count exceeded available single-seat benches)."
+            : "Seating Arrangement";
+        go($doneMsg, 'success', $examId);
     }
 }
 
 $exams = $pdo->query("SELECT * FROM exams ORDER BY exam_date DESC, id DESC")->fetchAll();
-$rooms = $pdo->query("SELECT * FROM rooms ORDER BY room_name")->fetchAll();
+$rooms = $pdo->query("SELECT * FROM rooms ORDER BY room_name ASC")->fetchAll();
+usort($rooms, fn($a, $b) => strnatcasecmp($a['room_name'], $b['room_name']));
 $selectedExam = (int)($_GET['exam_id'] ?? ($exams[0]['id'] ?? 0));
 $selected = null;
 foreach ($exams as $e) if ((int)$e['id'] === $selectedExam) $selected = $e;
 $subjects = [];
 $subjectStudents = [];
 if ($selectedExam) {
-    $st = $pdo->prepare("SELECT * FROM subjects WHERE exam_id = ? ORDER BY subject_code");
+    $st = $pdo->prepare("SELECT * FROM subjects WHERE exam_id = ? ORDER BY subject_code ASC");
     $st->execute([$selectedExam]);
     $subjects = $st->fetchAll();
 
-    $stStu = $pdo->prepare("SELECT ss.*, s.subject_code FROM subject_students ss JOIN subjects s ON s.id = ss.subject_id WHERE s.exam_id = ? ORDER BY s.subject_code, ss.student_no");
+    $stStu = $pdo->prepare("SELECT ss.*, s.subject_code FROM subject_students ss JOIN subjects s ON s.id = ss.subject_id WHERE s.exam_id = ? ORDER BY s.subject_code ASC, ss.student_no ASC");
     $stStu->execute([$selectedExam]);
     foreach ($stStu->fetchAll() as $sr) {
         $subjectStudents[$sr['subject_id']][] = $sr;
     }
+    foreach ($subjectStudents as &$list) {
+        usort($list, fn($a, $b) => compareRegisterNumbers($a['register_no'], $b['register_no']));
+    }
+    unset($list);
 }
 $seatRows = [];
 if ($selectedExam) {
-    $st = $pdo->prepare("SELECT s.*, r.room_name FROM seating s JOIN rooms r ON r.id=s.room_id WHERE s.exam_id=? ORDER BY r.room_name, s.bench_no, s.seat_no");
+    $st = $pdo->prepare("SELECT s.*, r.room_name, r.desk_count FROM seating s JOIN rooms r ON r.id=s.room_id WHERE s.exam_id=? ORDER BY s.bench_no ASC, s.seat_no ASC");
     $st->execute([$selectedExam]);
     $seatRows = $st->fetchAll();
 }
+
 $byRoom = [];
-foreach ($seatRows as $row) $byRoom[$row['room_name']][$row['bench_no']][] = $row;
+$byRoomSubject = [];
+$roomDesksMap = [];
+foreach ($rooms as $r) {
+    $m = getRoomMetrics($r['room_name'], (int)$r['desk_count']);
+    $roomDesksMap[$r['room_name']] = $m['usable_benches'];
+}
+foreach ($seatRows as $row) {
+    $rName = $row['room_name'];
+    $byRoom[$rName][$row['bench_no']][] = $row;
+    $byRoomSubject[$rName][$row['subject_code']][] = $row;
+}
+uksort($byRoom, 'strnatcasecmp');
+uksort($byRoomSubject, 'strnatcasecmp');
+foreach ($byRoomSubject as $rName => &$subGroups) {
+    ksort($subGroups);
+    foreach ($subGroups as $sCode => &$sList) {
+        usort($sList, fn($a, $b) => compareRegisterNumbers($a['register_no'], $b['register_no']));
+    }
+}
+unset($subGroups, $sList);
+
 $msg = $_GET['msg'] ?? ''; $type = $_GET['type'] ?? 'success';
 ?>
 <!doctype html>
@@ -446,23 +691,55 @@ input,select{width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:7px;
 input[type="file"]{padding:7px;background:#f8fafc}
 button,.btn{display:inline-block;border:0;background:var(--blue);color:white;padding:10px 15px;border-radius:7px;cursor:pointer;text-decoration:none;font-size:14px;margin-top:12px}
 button.danger{background:#b42318}button.secondary{background:#475569}.muted{color:#64748b;font-size:13px}.alert{padding:12px;border-radius:8px;margin-bottom:16px;background:#e8f5e9;color:#176b2c}.alert.error{background:#fdecec;color:#a11b1b}
-table{width:100%;border-collapse:collapse;font-size:14px}th,td{padding:9px;border-bottom:1px solid var(--line);text-align:left}th{background:#f8fafc}
-.inline{display:inline}.inline button{margin:0;padding:6px 9px}.room{margin:18px 0}.benches{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}
-.bench{border:1px solid var(--line);border-radius:8px;padding:10px;background:#fbfdff}.bench strong{display:block;margin-bottom:7px}
-.seat{font-size:13px;padding:7px;margin:4px 0;background:#eaf1fb;border-radius:5px;line-height:1.35}
+table{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:14px}th,td{padding:8px 9px;border:1px solid var(--line);text-align:left}th{background:#f1f5f9}
+.inline{display:inline}.inline button{margin:0;padding:6px 9px}.room{margin:22px 0;padding-bottom:14px;border-bottom:2px solid #cbd5e1}
+.three-rows{display:grid;grid-template-columns:repeat(3,1fr);gap:14px}
+.row-col{background:#f8fafc;border:1px solid var(--line);border-radius:10px;padding:10px}
+.row-col h4{margin:0 0 10px;padding:6px 10px;background:#173d75;color:#fff;border-radius:6px;font-size:14px;text-align:center}
+.bench{border:1px solid var(--line);border-radius:8px;padding:9px;background:#ffffff;margin-bottom:10px}
+.bench strong{display:block;margin-bottom:6px;font-size:13px;color:#1e293b}
+.seat{font-size:13px;padding:6px 8px;margin:4px 0;background:#eaf1fb;border-radius:5px;line-height:1.35}
 .seat .reg{font-weight:bold;color:#0f294a}.seat .sname{color:#334155;font-size:12px}
+.badge-lat{display:inline-block;background:#fef3c7;color:#92400e;font-size:10px;font-weight:bold;padding:1px 5px;border-radius:4px;margin-left:4px;vertical-align:middle}
 .actions{display:flex;gap:8px;flex-wrap:wrap}.actions button{margin-top:0}
 details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-size:13px;font-weight:bold}
 .stu-list{max-height:180px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;margin-top:6px;padding:6px;background:#f8fafc;font-size:12px}
-.print-only{display:none}
+.sub-badge{display:inline-block;background:#173d75;color:#fff;padding:3px 9px;border-radius:5px;font-size:13px;margin:10px 0 6px}
+.print-only-header{display:none}
+@media (max-width:850px){.three-rows{grid-template-columns:1fr}}
 @media print{
-  header,.no-print,.card.forms{display:none!important}
-  .print-only{display:block!important}
-  body{background:white}
+  @page{size:A4 portrait;margin:10mm}
+  header,.no-print,.card.forms,.screen-only{display:none!important}
+  body{background:white;-webkit-print-color-adjust:exact;print-color-adjust:exact}
   main{max-width:none;margin:0;padding:0}
-  .card{box-shadow:none;border:0;padding:0}
-  .room{page-break-inside:avoid}
-  .bench{border:1px solid #888}
+  .card{box-shadow:none;border:0;padding:0;margin:0}
+  .print-only-header{display:block;border-bottom:2px solid #173d75;padding-bottom:6px;margin-bottom:10px}
+  .print-only-header h2{margin:0 0 2px;font-size:16px;color:#173d75}
+  .print-only-header p{margin:0;font-size:12px;color:#334155}
+  .room,.room-print-block{
+    page-break-inside:avoid;
+    break-inside:avoid;
+    page-break-after:always;
+    break-after:page;
+    border-bottom:0;
+    margin:0;
+    padding:0;
+  }
+  .room-print-block:last-of-type{
+    page-break-after:auto;
+    break-after:auto;
+  }
+  .room h3,.room-print-block h3{margin:0 0 8px;font-size:15px}
+  .three-rows{grid-template-columns:repeat(3,1fr)!important;gap:8px}
+  .row-col{padding:6px;border-radius:6px}
+  .row-col h4{margin:0 0 6px;padding:4px 6px;font-size:12px}
+  .bench{border:1px solid #888;padding:6px;margin-bottom:6px;border-radius:5px}
+  .bench strong{font-size:11px;margin-bottom:4px}
+  .seat{font-size:11px;padding:4px 6px;margin:3px 0;line-height:1.25}
+  .seat .sname{font-size:10px}
+  .sub-badge{margin:6px 0 4px;padding:2px 7px;font-size:11px}
+  table{font-size:11px;margin-bottom:8px}
+  th,td{padding:4px 6px;border:1px solid #888}
 }
 </style>
 </head>
@@ -489,7 +766,7 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
 <input name="subject_code" placeholder="e.g. CS301" required>
 <label>Student list file (.csv or .xlsx)</label>
 <input type="file" name="student_file" accept=".csv,.xlsx" required>
-<p class="muted" style="margin:6px 0 0">Columns: <b>Register Number</b>, <b>Student Name</b>. <a href="?download_sample=1">Download sample CSV</a></p>
+<p class="muted" style="margin:6px 0 0">Columns: <b>Register Number</b>, <b>Student Name</b>. Sorted by Year → Dept → IGW then LIGW. <a href="?download_sample=1">Download sample CSV</a></p>
 <button type="submit">Upload & Add Subject</button>
 </form>
 </section>
@@ -498,10 +775,44 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
 <h2>3. Add Examination Room</h2>
 <form method="post"><input type="hidden" name="action" value="add_room">
 <input type="hidden" name="exam_id" value="<?=h($selectedExam)?>">
-<label>Room name / number</label><input name="room_name" placeholder="e.g. Room 101" required>
-<label>Total desks</label><input type="number" name="desk_count" min="1" required>
-<p class="muted">Capacity is automatically limited to the smaller of 30 students or 2 × desk count.</p>
+<label>Room type</label>
+<select name="room_type" id="room_type" onchange="toggleRoomUnit()">
+  <option value="classroom">Classroom (Desks — 2 seats per desk)</option>
+  <option value="seminar">Seminar Hall (Chairs — 1 seat per chair)</option>
+</select>
+<label>Room name / number</label>
+<input name="room_name" id="room_name" placeholder="e.g. Room 101 or Seminar Hall" oninput="autoDetectSeminar()" required>
+<label id="desk_count_label">Total desks</label>
+<div style="display:flex;gap:8px;align-items:center">
+  <input type="number" name="desk_count" id="desk_count" min="1" required>
+  <button type="button" id="double_desk_btn" class="secondary" style="display:none;margin-top:0;white-space:nowrap" onclick="convertDesksToChairs()" title="Convert entered desk count × 2 into individual chairs">×2 to Chairs</button>
+</div>
+<p class="muted" id="room_cap_hint">Capacity is automatically limited to the smaller of 34 students or 2 × desk count.</p>
 <button type="submit">Add Room</button></form>
+<script>
+function autoDetectSeminar() {
+  const nameVal = document.getElementById('room_name').value.toLowerCase();
+  const typeSel = document.getElementById('room_type');
+  if (nameVal.includes('seminar')) {
+    typeSel.value = 'seminar';
+  }
+  toggleRoomUnit();
+}
+function toggleRoomUnit() {
+  const isSem = document.getElementById('room_type').value === 'seminar' ||
+                document.getElementById('room_name').value.toLowerCase().includes('seminar');
+  document.getElementById('desk_count_label').textContent = isSem ? 'Total chairs' : 'Total desks';
+  document.getElementById('double_desk_btn').style.display = isSem ? 'inline-block' : 'none';
+  document.getElementById('room_cap_hint').textContent = isSem
+    ? 'Seminar Hall mode: counted as individual chairs (1 student per chair, no 34-seat limit). Tip: type 17 and click "×2 to Chairs" for 34 chairs.'
+    : 'Classroom mode: capacity is the smaller of 34 students or 2 × desk count (e.g. 17 desks = 34 seats).';
+}
+function convertDesksToChairs() {
+  const inp = document.getElementById('desk_count');
+  const val = parseInt(inp.value, 10);
+  if (val > 0) inp.value = val * 2;
+}
+</script>
 </section>
 </div>
 
@@ -512,7 +823,7 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
 <h3>Subjects</h3>
 <?php if($subjects): ?>
 <table>
-<tr><th>Subject code</th><th>Students</th><th>Student Register List</th><th>Action</th></tr>
+<tr><th>Subject code</th><th>Students</th><th>Student Register List (Year → Dept → IGW + LIGW)</th><th>Action</th></tr>
 <?php foreach($subjects as $s): $stuList = $subjectStudents[$s['id']] ?? []; ?>
 <tr>
   <td><strong><?=h($s['subject_code'])?></strong></td>
@@ -521,8 +832,8 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
     <details>
       <summary>View <?=count($stuList)?> students</summary>
       <div class="stu-list">
-        <?php foreach($stuList as $stItem): ?>
-          <div><?=h($stItem['student_no'])?>. <b><?=h($stItem['register_no'])?></b> — <?=h($stItem['student_name'])?></div>
+        <?php foreach($stuList as $idx => $stItem): $parsed = parseRegisterNo($stItem['register_no']); ?>
+          <div><?=($idx + 1)?>. <b><?=h($stItem['register_no'])?></b><?php if($parsed['is_lateral']): ?><span class="badge-lat">LE</span><?php endif; ?> — <?=h($stItem['student_name'])?></div>
         <?php endforeach; ?>
       </div>
     </details>
@@ -544,12 +855,12 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
 
 <section class="card no-print">
 <h2>5. Available Rooms</h2>
-<?php if($rooms): ?><table><tr><th>Room</th><th>Desks</th><th>Maximum capacity</th><th>Action</th></tr><?php foreach($rooms as $r): ?><tr><td><?=h($r['room_name'])?></td><td><?=h($r['desk_count'])?></td><td><?=min(30,(int)$r['desk_count']*2)?></td><td><form class="inline" method="post" onsubmit="return confirm('Remove this room?')"><input type="hidden" name="action" value="delete_room"><input type="hidden" name="exam_id" value="<?=h($selectedExam)?>"><input type="hidden" name="room_id" value="<?=h($r['id'])?>"><button class="danger">Remove</button></form></td></tr><?php endforeach; ?></table><?php else: ?><p class="muted">No rooms added yet.</p><?php endif; ?>
+<?php if($rooms): ?><table><tr><th>Room</th><th>Type</th><th>Desks / Chairs</th><th>Maximum capacity</th><th>Action</th></tr><?php foreach($rooms as $r): $rm = getRoomMetrics($r['room_name'], (int)$r['desk_count']); ?><tr><td><?=h($r['room_name'])?></td><td><?=$rm['is_seminar']?'Seminar Hall (Chairs)':'Classroom (Desks)'?></td><td><?=h($r['desk_count'])?> <?=$rm['unit_label']?></td><td><?=$rm['capacity']?></td><td><form class="inline" method="post" onsubmit="return confirm('Remove this room?')"><input type="hidden" name="action" value="delete_room"><input type="hidden" name="exam_id" value="<?=h($selectedExam)?>"><input type="hidden" name="room_id" value="<?=h($r['id'])?>"><button class="danger">Remove</button></form></td></tr><?php endforeach; ?></table><?php else: ?><p class="muted">No rooms added yet.</p><?php endif; ?>
 </section>
 
 <section class="card no-print">
 <h2>6. Generate Seating Arrangement</h2>
-<p class="muted">Generation replaces the previous arrangement for the selected examination. Each bench will contain no more than two students, and their subject codes will be different.</p>
+<p class="muted">Fills Room 1 (Row 1 → Row 2 → Row 3) sequentially in Year → Department → Regular (IGW) followed immediately by Lateral (LIGW) → Ascending Roll order, keeping LIGW in the same room whenever seats remain vacant after IGW.</p>
 <form method="post" onsubmit="return confirm('Generate or replace the seating arrangement for this examination?')">
 <input type="hidden" name="action" value="generate"><input type="hidden" name="exam_id" value="<?=h($selectedExam)?>">
 <button type="submit" <?=(!$subjects || !$rooms)?'disabled':''?>>Generate Seating Arrangement</button>
@@ -559,49 +870,107 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
 <?php if($seatRows): ?>
 <section class="card">
 <div class="actions no-print" style="justify-content:space-between;align-items:center">
-  <h2>Generated Seating Chart</h2>
+  <h2>Generated Seating Chart (3-Row Layout)</h2>
   <button onclick="window.print()">Print Seating Chart</button>
 </div>
-<p><strong><?=h($selected['exam_name'] ?? '')?> — <?=h($selected['exam_date'] ?? '')?></strong></p>
+<p class="screen-only"><strong><?=h($selected['exam_name'] ?? '')?> — <?=h($selected['exam_date'] ?? '')?></strong></p>
 
-<?php foreach($byRoom as $roomName=>$benches): ?>
+<?php foreach($byRoom as $roomName => $benches):
+    $totalRoomBenches = max($roomDesksMap[$roomName] ?? 1, max(array_keys($benches)));
+    $perRow = max(1, (int)ceil($totalRoomBenches / 3));
+?>
 <div class="room">
-  <h3><?=h($roomName)?></h3>
-  <div class="benches">
-  <?php foreach($benches as $benchNo=>$seats): ?>
-    <div class="bench">
-      <strong>Bench <?=h($benchNo)?></strong>
-      <?php foreach($seats as $seat): ?>
-        <div class="seat">
-          Seat <?=h($seat['seat_no'])?>: <b><?=h($seat['subject_code'])?></b><br>
-          <span class="reg"><?=h($seat['register_no'])?></span><br>
-          <span class="sname"><?=h($seat['student_name'])?></span>
+  <div class="print-only-header">
+    <h2>Indira Gandhi Institute of Engineering and Technology</h2>
+    <p><strong><?=h($selected['exam_name'] ?? '')?></strong> | Date: <strong><?=h($selected['exam_date'] ?? '')?></strong> | Room: <strong><?=h($roomName)?></strong> (Bench Layout)</p>
+  </div>
+  <h3>Room No : <?=h($roomName)?> </h3>
+  <div class="three-rows">
+    <?php for ($rowNum = 1; $rowNum <= 3; $rowNum++):
+        $startBench = ($rowNum - 1) * $perRow + 1;
+        $endBench   = min($totalRoomBenches, $rowNum * $perRow);
+    ?>
+    <div class="row-col">
+      <h4>Row <?= $rowNum ?></h4>
+      <?php
+      $hasBenchesInRow = false;
+      for ($bNo = $startBench; $bNo <= $endBench; $bNo++):
+          if (!isset($benches[$bNo])) continue;
+          $hasBenchesInRow = true;
+          $rowBenchIndex = $bNo - $startBench + 1;
+      ?>
+        <?php $isSemRoom = isSeminarHall($roomName); ?>
+        <div class="bench">
+          <strong>Row <?= $rowNum ?> — <?= $isSemRoom ? "Chair $rowBenchIndex" : "Bench $rowBenchIndex" ?> <span class="muted">(<?= $isSemRoom ? "Chair #$bNo" : "Desk #$bNo" ?>)</span></strong>
+          <?php foreach($benches[$bNo] as $seat): $parsed = parseRegisterNo($seat['register_no']); ?>
+            <div class="seat">
+              <?= $isSemRoom ? "Chair #$bNo" : "Seat " . h($seat['seat_no']) ?>: <b><?=h($seat['subject_code'])?></b><br>
+              <span class="reg"><?=h($seat['register_no'])?></span><?php if($parsed['is_lateral']): ?><span class="badge-lat">LE</span><?php endif; ?><br>
+              <span class="sname"><?=h($seat['student_name'])?></span>
+            </div>
+          <?php endforeach; ?>
         </div>
-      <?php endforeach; ?>
+      <?php endfor; ?>
+      <?php if (!$hasBenchesInRow): ?>
+        <p class="muted" style="text-align:center">Empty</p>
+      <?php endif; ?>
     </div>
-  <?php endforeach; ?>
+    <?php endfor; ?>
   </div>
 </div>
 <?php endforeach; ?>
 
-<h3>Room-wise Student Register Summary</h3>
-<table>
-  <tr><th>Room</th><th>Bench</th><th>Seat</th><th>Subject Code</th><th>Register Number</th><th>Student Name</th></tr>
-  <?php foreach($seatRows as $sr): ?>
-  <tr>
-    <td><?=h($sr['room_name'])?></td>
-    <td><?=h($sr['bench_no'])?></td>
-    <td><?=h($sr['seat_no'])?></td>
-    <td><b><?=h($sr['subject_code'])?></b></td>
-    <td><b><?=h($sr['register_no'])?></b></td>
-    <td><?=h($sr['student_name'])?></td>
-  </tr>
+<h2 class="screen-only" style="margin-top:24px">Room-wise & Subject-wise Register List (Year → Dept → IGW + LIGW)</h2>
+<?php foreach($byRoomSubject as $roomName => $subGroups):
+    $totB = $roomDesksMap[$roomName] ?? 15;
+    $pRow = max(1, (int)ceil($totB / 3));
+?>
+<div class="room-print-block">
+  <div class="print-only-header">
+    <h2>Indira Gandhi Institute of Engineering and Technology</h2>
+    <p><strong><?=h($selected['exam_name'] ?? '')?></strong> | Date: <strong><?=h($selected['exam_date'] ?? '')?></strong> | Room: <strong><?=h($roomName)?></strong> (Register List)</p>
+  </div>
+  <h3><?=h($roomName)?></h3>
+  <?php foreach($subGroups as $subCode => $stuRows):
+      $firstReg = $stuRows[0]['register_no'] ?? '';
+      $lastReg  = $stuRows[count($stuRows) - 1]['register_no'] ?? '';
+  ?>
+    <div class="sub-badge">Subject: <?=h($subCode)?> (<?=count($stuRows)?> Students: <?=h($firstReg)?> to <?=h($lastReg)?>)</div>
+    <table>
+      <tr>
+        <th style="width:55px">Sl.No</th>
+        <th style="width:170px">Register Number</th>
+        <th>Student Name</th>
+        <th style="width:85px">Row</th>
+        <?php $isSemList = isSeminarHall($roomName); ?>
+        <th style="width:95px"><?= $isSemList ? 'Chair' : 'Bench' ?></th>
+        <th style="width:70px">Seat</th>
+      </tr>
+      <?php foreach($stuRows as $idx => $sr):
+          $bNo  = (int)$sr['bench_no'];
+          $rNum = (int)ceil($bNo / $pRow);
+          $rbNo = $bNo - ($rNum - 1) * $pRow;
+          $parsed = parseRegisterNo($sr['register_no']);
+      ?>
+      <tr>
+        <td><?=($idx + 1)?></td>
+        <td><b><?=h($sr['register_no'])?></b><?php if($parsed['is_lateral']): ?><span class="badge-lat">LE</span><?php endif; ?></td>
+        <td><?=h($sr['student_name'])?></td>
+        <td>Row <?=$rNum?></td>
+        <td><?= $isSemList ? "Chair $rbNo (#$bNo)" : "Bench $rbNo" ?></td>
+        <td>Seat <?=h($sr['seat_no'])?></td>
+      </tr>
+      <?php endforeach; ?>
+    </table>
   <?php endforeach; ?>
-</table>
+</div>
+<?php endforeach; ?>
 
-<h3 style="margin-top:20px">Subject-wise Allocation</h3>
+<div class="no-print">
+<h3 style="margin-top:20px">Subject-wise Total Allocation</h3>
 <table><tr><th>Subject</th><th>Allocated</th></tr>
 <?php foreach($subjects as $s): $count=0; foreach($seatRows as $sr) if($sr['subject_code']===$s['subject_code']) $count++; ?><tr><td><?=h($s['subject_code'])?></td><td><?=$count?> / <?=h($s['student_count'])?></td></tr><?php endforeach; ?></table>
+</div>
 </section>
 <?php endif; ?>
 <p class="muted no-print">Upload a .csv or .xlsx student list for each subject code to assign seats with actual Register Numbers and Student Names.</p>
