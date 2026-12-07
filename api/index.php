@@ -1,7 +1,7 @@
 <?php
 error_reporting(E_ALL & ~E_DEPRECATED);
 require __DIR__ . '/config.php';
-
+//Rahul
 function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); }
 function go($msg, $type = 'success', $examId = 0) {
     $url = 'index.php?msg=' . urlencode($msg) . '&type=' . urlencode($type);
@@ -13,7 +13,6 @@ function go($msg, $type = 'success', $examId = 0) {
 function isSeminarHall(string $roomName): bool {
     return stripos($roomName, 'seminar') !== false;
 }
-
 function getRoomMetrics(string $roomName, int $count): array {
     if (isSeminarHall($roomName)) {
         $chairs = max(1, $count);
@@ -705,6 +704,9 @@ table{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:14px}th,t
 details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-size:13px;font-weight:bold}
 .stu-list{max-height:180px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;margin-top:6px;padding:6px;background:#f8fafc;font-size:12px}
 .sub-badge{display:inline-block;background:#173d75;color:#fff;padding:3px 9px;border-radius:5px;font-size:13px;margin:10px 0 6px}
+.room-subject-footer{margin-top:12px;padding:8px 12px;background:#f1f5f9;border:1px solid var(--line);border-radius:6px;font-size:13px;font-weight:bold;color:#0f294a;display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.room-subject-footer span{background:#ffffff;border:1px solid #cbd5e1;padding:4px 10px;border-radius:5px}
+.room-subject-footer .room-total-chip{margin-left:auto;background:#173d75;color:#ffffff;border-color:#173d75}
 .print-only-header{display:none}
 @media (max-width:850px){.three-rows{grid-template-columns:1fr}}
 @media print{
@@ -738,6 +740,8 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
   .seat{font-size:11px;padding:4px 6px;margin:3px 0;line-height:1.25}
   .seat .sname{font-size:10px}
   .sub-badge{margin:6px 0 4px;padding:2px 7px;font-size:11px}
+  .room-subject-footer{margin-top:8px;padding:5px 8px;font-size:11px;border:1px solid #888;gap:8px}
+  .room-subject-footer span{padding:2px 7px;border:1px solid #888}
   table{font-size:11px;margin-bottom:8px}
   th,td{padding:4px 6px;border:1px solid #888}
 }
@@ -917,6 +921,15 @@ function convertDesksToChairs() {
     </div>
     <?php endfor; ?>
   </div>
+
+  <?php if (!empty($byRoomSubject[$roomName])): ?>
+  <div class="room-subject-footer">
+    <?php foreach ($byRoomSubject[$roomName] as $subCode => $stuList): ?>
+      <span><?= h($subCode) ?> - <?= count($stuList) ?></span>
+    <?php endforeach; ?>
+    <span class="room-total-chip">Total - <?= array_sum(array_map('count', $byRoomSubject[$roomName])) ?></span>
+  </div>
+  <?php endif; ?>
 </div>
 <?php endforeach; ?>
 
@@ -963,9 +976,15 @@ function convertDesksToChairs() {
       <?php endforeach; ?>
     </table>
   <?php endforeach; ?>
+
+  <div class="room-subject-footer">
+    <?php foreach ($subGroups as $subCode => $stuRows): ?>
+      <span><?= h($subCode) ?> - <?= count($stuRows) ?></span>
+    <?php endforeach; ?>
+    <span class="room-total-chip">Total - <?= array_sum(array_map('count', $subGroups)) ?></span>
+  </div>
 </div>
 <?php endforeach; ?>
-
 <div class="no-print">
 <h3 style="margin-top:20px">Subject-wise Total Allocation</h3>
 <table><tr><th>Subject</th><th>Allocated</th></tr>
@@ -975,4 +994,5 @@ function convertDesksToChairs() {
 <?php endif; ?>
 <p class="muted no-print">Upload a .csv or .xlsx student list for each subject code to assign seats with actual Register Numbers and Student Names.</p>
 </main>
-</body></html>
+</body>
+</html>
