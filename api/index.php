@@ -945,4 +945,3 @@ function convertDesksToChairs() {
 <p class="muted no-print">Upload a .csv or .xlsx student list for each subject code to assign seats with actual Register Numbers and Student Names.</p>
 </main>
 </body></html>
-```[cite: 4]
