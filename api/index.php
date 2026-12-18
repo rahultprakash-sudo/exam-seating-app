@@ -347,14 +347,27 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
     if ($action === 'generate') {
         $examId = (int)($_POST['exam_id'] ?? 0);
+        $selectedRoomIds = array_values(array_unique(array_filter(array_map('intval', $_POST['selected_rooms'] ?? []))));
+
         $subjectsStmt = $pdo->prepare("SELECT id, subject_code, student_count FROM subjects WHERE exam_id = ? ORDER BY student_count DESC, subject_code ASC");
         $subjectsStmt->execute([$examId]);
         $subjects = $subjectsStmt->fetchAll();
-        $rooms = $pdo->query("SELECT id, room_name, desk_count FROM rooms ORDER BY room_name ASC")->fetchAll();
+
+        if (!$examId || !$subjects) {
+            go('Add at least one subject before generating.', 'error', $examId);
+        }
+        if (empty($selectedRoomIds)) {
+            go('Please select at least one room from the master list to generate seating.', 'error', $examId);
+        }
+
+        $placeholders = implode(',', array_fill(0, count($selectedRoomIds), '?'));
+        $roomsStmt = $pdo->prepare("SELECT id, room_name, desk_count FROM rooms WHERE id IN ($placeholders) ORDER BY room_name ASC");
+        $roomsStmt->execute($selectedRoomIds);
+        $rooms = $roomsStmt->fetchAll();
         usort($rooms, fn($a, $b) => strnatcasecmp($a['room_name'], $b['room_name']));
 
-        if (!$examId || !$subjects || !$rooms) {
-            go('Add at least one subject and one room before generating.', 'error', $examId);
+        if (!$rooms) {
+            go('Selected rooms were not found in the master list.', 'error', $examId);
         }
 
         $studentQueues = [];
@@ -400,16 +413,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $maxSubjectCount = max(array_map('intval', array_column($subjects, 'student_count')));
         if ($maxSubjectCount > $totalUsableBenches) {
             go(
-                "Insufficient benches to keep same-subject students separated. " .
-                "Largest subject has $maxSubjectCount students, but only $totalUsableBenches benches/chairs are available. " .
-                "Please add more rooms/benches.",
+                "Selected rooms do not have enough benches to keep same-subject students separated. " .
+                "Largest subject has $maxSubjectCount students, but selected rooms only have $totalUsableBenches benches/chairs. " .
+                "Please select more rooms.",
                 'error',
                 $examId
             );
         }
 
         if ($totalStudents > $totalCapacity) {
-            go("Insufficient room capacity. Students: $totalStudents; available capacity: $totalCapacity.", 'error', $examId);
+            go("Insufficient capacity in selected rooms. Students: $totalStudents; selected rooms capacity: $totalCapacity. Please select more rooms.", 'error', $examId);
         }
 
         $remaining = [];
@@ -552,11 +565,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         unset($room);
 
-        // Pass 2 (overflow onto same-subject benches) has been intentionally removed
-        // so that same-subject students are NEVER seated on the same bench.
-
         if ($placed < $totalStudents) {
-            go("Could not seat all students without placing the same subject together. Placed $placed of $totalStudents. Add more rooms/benches so every student of the same subject has a separate bench.", 'error', $examId);
+            go("Could not seat all students in the selected rooms without placing the same subject together. Placed $placed of $totalStudents. Please select more rooms.", 'error', $examId);
         }
 
         $pdo->beginTransaction();
@@ -585,7 +595,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->rollBack();
             go('Could not save seating arrangement: ' . $e->getMessage(), 'error', $examId);
         }
-        go("Seating arrangement generated for all $placed students (strictly no same-subject students on the same bench).", 'success', $examId);
+        $usedRoomsCount = count($roomState);
+        go("Seating arrangement generated for all $placed students across $usedRoomsCount selected room(s) (strictly no same-subject students on the same bench).", 'success', $examId);
     }
 }
 
@@ -597,10 +608,12 @@ $selected = null;
 foreach ($exams as $e) if ((int)$e['id'] === $selectedExam) $selected = $e;
 $subjects = [];
 $subjectStudents = [];
+$totalExamStudents = 0;
 if ($selectedExam) {
     $st = $pdo->prepare("SELECT * FROM subjects WHERE exam_id = ? ORDER BY subject_code ASC");
     $st->execute([$selectedExam]);
     $subjects = $st->fetchAll();
+    $totalExamStudents = array_sum(array_map('intval', array_column($subjects, 'student_count')));
 
     $stStu = $pdo->prepare("SELECT ss.*, s.subject_code FROM subject_students ss JOIN subjects s ON s.id = ss.subject_id WHERE s.exam_id = ? ORDER BY s.subject_code ASC, ss.student_no ASC");
     $stStu->execute([$selectedExam]);
@@ -613,10 +626,14 @@ if ($selectedExam) {
     unset($list);
 }
 $seatRows = [];
+$usedRoomIds = [];
 if ($selectedExam) {
     $st = $pdo->prepare("SELECT s.*, r.room_name, r.desk_count FROM seating s JOIN rooms r ON r.id=s.room_id WHERE s.exam_id=? ORDER BY s.bench_no ASC, s.seat_no ASC");
     $st->execute([$selectedExam]);
     $seatRows = $st->fetchAll();
+    foreach ($seatRows as $row) {
+        $usedRoomIds[(int)$row['room_id']] = true;
+    }
 }
 
 $byRoom = [];
@@ -658,6 +675,7 @@ main{max-width:1200px;margin:24px auto;padding:0 16px}.grid{display:grid;grid-te
 h2{font-size:18px;margin:0 0 14px}label{display:block;font-size:13px;font-weight:bold;margin:10px 0 5px}
 input,select{width:100%;padding:10px;border:1px solid #cbd5e1;border-radius:7px;font-size:14px}
 input[type="file"]{padding:7px;background:#f8fafc}
+input[type="checkbox"]{width:auto;margin:0;cursor:pointer}
 button,.btn{display:inline-block;border:0;background:var(--blue);color:white;padding:10px 15px;border-radius:7px;cursor:pointer;text-decoration:none;font-size:14px;margin-top:12px}
 button.danger{background:#b42318}button.secondary{background:#475569}.muted{color:#64748b;font-size:13px}.alert{padding:12px;border-radius:8px;margin-bottom:16px;background:#e8f5e9;color:#176b2c}.alert.error{background:#fdecec;color:#a11b1b}
 table{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:14px}th,td{padding:8px 9px;border:1px solid var(--line);text-align:left}th{background:#f1f5f9}
@@ -676,6 +694,14 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
 .sub-badge{display:inline-block;background:#173d75;color:#fff;padding:3px 9px;border-radius:5px;font-size:13px;margin:10px 0 6px}
 .room-subject-summary{background:#f1f5f9;border:1px solid #cbd5e1;border-radius:6px;padding:6px 10px;margin:6px 0 10px;font-size:13px;color:#0f294a}
 .room-subject-summary strong{color:#173d75}
+.room-picker-bar{display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin:12px 0 10px}
+.room-picker-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(220px,1fr));gap:10px;margin-bottom:12px}
+.room-pick-item{display:flex;align-items:flex-start;gap:8px;border:1px solid #cbd5e1;border-radius:8px;padding:9px 10px;background:#f8fafc;cursor:pointer;margin:0;font-weight:normal}
+.room-pick-item:hover{background:#eef4fc;border-color:#2457a7}
+.room-pick-item input[type="checkbox"]{margin-top:3px}
+.room-pick-meta{font-size:12px;color:#475569;margin-top:2px}
+.room-pick-summary{background:#f1f5f9;border:1px solid #cbd5e1;border-radius:8px;padding:9px 12px;font-size:13px;color:#0f294a}
+.room-pick-summary.warn{background:#fdecec;border-color:#f5c2c0;color:#a11b1b}
 .print-only-header{display:none}
 @media (max-width:850px){.three-rows{grid-template-columns:1fr}}
 @media print{
@@ -750,7 +776,7 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
 </section>
 
 <section class="card forms">
-<h2>3. Add Examination Room</h2>
+<h2>3. Add Examination Room (Master List)</h2>
 <form method="post"><input type="hidden" name="action" value="add_room">
 <input type="hidden" name="exam_id" value="<?=h($selectedExam)?>">
 <label>Room type</label>
@@ -827,22 +853,98 @@ function convertDesksToChairs() {
 </tr>
 <?php endforeach; ?>
 </table>
-<p><strong>Total students across all subjects: <?=array_sum(array_column($subjects,'student_count'))?></strong></p>
+<p><strong>Total students across all subjects: <?= $totalExamStudents ?></strong></p>
 <?php else: ?><p class="muted">No subjects added for this examination.</p><?php endif; ?>
 </section>
 
 <section class="card no-print">
-<h2>5. Available Rooms</h2>
+<h2>5. Master Rooms List</h2>
 <?php if($rooms): ?><table><tr><th>Room</th><th>Type</th><th>Desks / Chairs</th><th>Maximum capacity</th><th>Action</th></tr><?php foreach($rooms as $r): $rm = getRoomMetrics($r['room_name'], (int)$r['desk_count']); ?><tr><td><?=h($r['room_name'])?></td><td><?=$rm['is_seminar']?'Seminar Hall (Chairs)':'Classroom (Desks)'?></td><td><?=h($r['desk_count'])?> <?=$rm['unit_label']?></td><td><?=$rm['capacity']?></td><td><form class="inline" method="post" onsubmit="return confirm('Remove this room?')"><input type="hidden" name="action" value="delete_room"><input type="hidden" name="exam_id" value="<?=h($selectedExam)?>"><input type="hidden" name="room_id" value="<?=h($r['id'])?>"><button class="danger">Remove</button></form></td></tr><?php endforeach; ?></table><?php else: ?><p class="muted">No rooms added yet.</p><?php endif; ?>
 </section>
 
 <section class="card no-print">
 <h2>6. Generate Seating Arrangement</h2>
-<p class="muted">Fills Room 1 (Row 1 → Row 2 → Row 3) sequentially in Year → Department → Regular (IGW) followed immediately by Lateral (LIGW) → Ascending Roll order. Same-subject students are never placed on the same bench (1 student per bench if only one subject remains).</p>
-<form method="post" onsubmit="return confirm('Generate or replace the seating arrangement for this examination?')">
-<input type="hidden" name="action" value="generate"><input type="hidden" name="exam_id" value="<?=h($selectedExam)?>">
+<p class="muted">Select the rooms you want to use from your master list below. Fills selected rooms in order (Row 1 → Row 2 → Row 3) by Year → Department → Regular (IGW) then Lateral (LIGW) → Roll order. Same-subject students are never placed on the same bench.</p>
+<form method="post" onsubmit="return validateRoomSelection()">
+<input type="hidden" name="action" value="generate">
+<input type="hidden" name="exam_id" value="<?=h($selectedExam)?>">
+
+<?php if($rooms): ?>
+<div class="room-picker-bar">
+  <strong style="font-size:14px">Select Rooms for this Examination:</strong>
+  <div class="actions">
+    <button type="button" class="secondary" style="padding:6px 11px;font-size:13px" onclick="setAllRooms(true)">Select All</button>
+    <button type="button" class="secondary" style="padding:6px 11px;font-size:13px" onclick="setAllRooms(false)">Clear All</button>
+  </div>
+</div>
+
+<div class="room-picker-grid">
+  <?php foreach($rooms as $r):
+      $rm = getRoomMetrics($r['room_name'], (int)$r['desk_count']);
+      $isChecked = !empty($usedRoomIds) ? isset($usedRoomIds[(int)$r['id']]) : true;
+  ?>
+  <label class="room-pick-item">
+    <input type="checkbox"
+           name="selected_rooms[]"
+           value="<?=h($r['id'])?>"
+           data-benches="<?=$rm['usable_benches']?>"
+           data-capacity="<?=$rm['capacity']?>"
+           onchange="updateRoomPickerSummary()"
+           <?=$isChecked ? 'checked' : ''?>>
+    <div>
+      <strong><?=h($r['room_name'])?></strong>
+      <div class="room-pick-meta">
+        <?=$rm['is_seminar'] ? 'Seminar Hall' : 'Classroom'?> · <?=h($r['desk_count'])?> <?=$rm['unit_label']?> · Cap: <?=$rm['capacity']?>
+      </div>
+    </div>
+  </label>
+  <?php endforeach; ?>
+</div>
+
+<div id="room_pick_summary" class="room-pick-summary"></div>
+<?php else: ?>
+<p class="muted">No rooms available in the master list. Add rooms in Section 3 first.</p>
+<?php endif; ?>
+
 <button type="submit" <?=(!$subjects || !$rooms)?'disabled':''?>>Generate Seating Arrangement</button>
 </form>
+
+<script>
+const TOTAL_EXAM_STUDENTS = <?= (int)$totalExamStudents ?>;
+function setAllRooms(checked) {
+  document.querySelectorAll('input[name="selected_rooms[]"]').forEach(cb => { cb.checked = checked; });
+  updateRoomPickerSummary();
+}
+function updateRoomPickerSummary() {
+  const summaryEl = document.getElementById('room_pick_summary');
+  if (!summaryEl) return;
+  let roomCount = 0, totalBenches = 0, totalCap = 0;
+  document.querySelectorAll('input[name="selected_rooms[]"]:checked').forEach(cb => {
+    roomCount++;
+    totalBenches += parseInt(cb.dataset.benches, 10) || 0;
+    totalCap += parseInt(cb.dataset.capacity, 10) || 0;
+  });
+  summaryEl.className = 'room-pick-summary';
+  if (roomCount === 0) {
+    summaryEl.classList.add('warn');
+    summaryEl.innerHTML = '<strong>No rooms selected.</strong> Please select at least one room.';
+  } else if (totalCap < TOTAL_EXAM_STUDENTS) {
+    summaryEl.classList.add('warn');
+    summaryEl.innerHTML = `Selected: <strong>${roomCount} room(s)</strong> | Benches/Chairs: <strong>${totalBenches}</strong> | Capacity: <strong>${totalCap}</strong> — Insufficient for <strong>${TOTAL_EXAM_STUDENTS}</strong> students. Select more rooms.`;
+  } else {
+    summaryEl.innerHTML = `Selected: <strong>${roomCount} room(s)</strong> | Benches/Chairs: <strong>${totalBenches}</strong> | Capacity: <strong>${totalCap}</strong> (Total Students: <strong>${TOTAL_EXAM_STUDENTS}</strong>)`;
+  }
+}
+function validateRoomSelection() {
+  const checked = document.querySelectorAll('input[name="selected_rooms[]"]:checked').length;
+  if (checked === 0) {
+    alert('Please select at least one room from the master list before generating seating.');
+    return false;
+  }
+  return confirm('Generate or replace the seating arrangement using the selected ' + checked + ' room(s)?');
+}
+updateRoomPickerSummary();
+</script>
 </section>
 
 <?php if($seatRows): ?>
