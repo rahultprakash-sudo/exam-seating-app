@@ -674,6 +674,8 @@ table{width:100%;border-collapse:collapse;font-size:14px;margin-bottom:14px}th,t
 details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-size:13px;font-weight:bold}
 .stu-list{max-height:180px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;margin-top:6px;padding:6px;background:#f8fafc;font-size:12px}
 .sub-badge{display:inline-block;background:#173d75;color:#fff;padding:3px 9px;border-radius:5px;font-size:13px;margin:10px 0 6px}
+.room-subject-summary{background:#f1f5f9;border:1px solid #cbd5e1;border-radius:6px;padding:6px 10px;margin:6px 0 10px;font-size:13px;color:#0f294a}
+.room-subject-summary strong{color:#173d75}
 .print-only-header{display:none}
 @media (max-width:850px){.three-rows{grid-template-columns:1fr}}
 @media print{
@@ -699,6 +701,13 @@ details{margin-top:6px}details summary{cursor:pointer;color:var(--blue);font-siz
     break-after:auto;
   }
   .room h3,.room-print-block h3{margin:0 0 8px;font-size:15px}
+  .room-subject-summary{
+    background:#f1f5f9!important;
+    border:1px solid #888;
+    padding:4px 8px;
+    margin:4px 0 8px;
+    font-size:11px;
+  }
   .three-rows{grid-template-columns:repeat(3,1fr)!important;gap:8px}
   .row-col{padding:6px;border-radius:6px}
   .row-col h4{margin:0 0 6px;padding:4px 6px;font-size:12px}
@@ -847,6 +856,15 @@ function convertDesksToChairs() {
 <?php foreach($byRoom as $roomName => $benches):
     $totalRoomBenches = max($roomDesksMap[$roomName] ?? 1, max(array_keys($benches)));
     $perRow = max(1, (int)ceil($totalRoomBenches / 3));
+    $roomSubCounts = [];
+    $roomTotalStu = 0;
+    if (!empty($byRoomSubject[$roomName])) {
+        foreach ($byRoomSubject[$roomName] as $sc => $sRows) {
+            $cnt = count($sRows);
+            $roomSubCounts[] = h($sc) . ' = ' . $cnt;
+            $roomTotalStu += $cnt;
+        }
+    }
 ?>
 <div class="room">
   <div class="print-only-header">
@@ -854,6 +872,10 @@ function convertDesksToChairs() {
     <p><strong><?=h($selected['exam_name'] ?? '')?></strong> | Date: <strong><?=h($selected['exam_date'] ?? '')?></strong> | Room: <strong><?=h($roomName)?></strong> (Bench Layout)</p>
   </div>
   <h3>Room No : <?=h($roomName)?> </h3>
+  <div class="room-subject-summary">
+    <strong>Subject-wise Count:</strong> <?= implode(', ', $roomSubCounts) ?>
+    &nbsp;|&nbsp; <strong>Total: <?= $roomTotalStu ?></strong>
+  </div>
   <div class="three-rows">
     <?php for ($rowNum = 1; $rowNum <= 3; $rowNum++):
         $startBench = ($rowNum - 1) * $perRow + 1;
@@ -893,6 +915,13 @@ function convertDesksToChairs() {
 <?php foreach($byRoomSubject as $roomName => $subGroups):
     $totB = $roomDesksMap[$roomName] ?? 15;
     $pRow = max(1, (int)ceil($totB / 3));
+    $regSubCounts = [];
+    $regTotalStu = 0;
+    foreach ($subGroups as $sc => $sRows) {
+        $cnt = count($sRows);
+        $regSubCounts[] = h($sc) . ' = ' . $cnt;
+        $regTotalStu += $cnt;
+    }
 ?>
 <div class="room-print-block">
   <div class="print-only-header">
@@ -900,6 +929,10 @@ function convertDesksToChairs() {
     <p><strong><?=h($selected['exam_name'] ?? '')?></strong> | Date: <strong><?=h($selected['exam_date'] ?? '')?></strong> | Room: <strong><?=h($roomName)?></strong> (Register List)</p>
   </div>
   <h3><?=h($roomName)?></h3>
+  <div class="room-subject-summary">
+    <strong>Subject-wise Count:</strong> <?= implode(', ', $regSubCounts) ?>
+    &nbsp;|&nbsp; <strong>Total: <?= $regTotalStu ?></strong>
+  </div>
   <?php foreach($subGroups as $subCode => $stuRows):
       $firstReg = $stuRows[0]['register_no'] ?? '';
       $lastReg  = $stuRows[count($stuRows) - 1]['register_no'] ?? '';
