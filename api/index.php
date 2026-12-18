@@ -393,11 +393,24 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         $totalStudents = array_sum(array_column($subjects, 'student_count'));
         $totalCapacity = array_sum(array_column($roomState, 'capacity'));
+        $totalUsableBenches = array_sum(array_column($roomState, 'usable_benches'));
+
+        // Strict rule: No two students of the same subject can share a bench.
+        // If there is only 1 subject, every student needs their own bench (1 student per bench).
+        $maxSubjectCount = max(array_map('intval', array_column($subjects, 'student_count')));
+        if ($maxSubjectCount > $totalUsableBenches) {
+            go(
+                "Insufficient benches to keep same-subject students separated. " .
+                "Largest subject has $maxSubjectCount students, but only $totalUsableBenches benches/chairs are available. " .
+                "Please add more rooms/benches.",
+                'error',
+                $examId
+            );
+        }
+
         if ($totalStudents > $totalCapacity) {
             go("Insufficient room capacity. Students: $totalStudents; available capacity: $totalCapacity.", 'error', $examId);
         }
-
-        $totalUsableBenches = array_sum(array_column($roomState, 'usable_benches'));
 
         $remaining = [];
         foreach ($subjects as $s) {
@@ -406,7 +419,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $studentIndices = array_fill_keys(array_keys($remaining), 0);
         $placed = 0;
         $benchesRemainingTotal = $totalUsableBenches;
-        $overflowWarningCount = 0;
 
         $activeSeat1Sub = null;
         $activeSeat2Sub = null;
@@ -511,7 +523,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $roomOccupied++;
                 }
 
-                // Seat 2
+                // Seat 2: Strictly exclude Seat 1's subject ($sub1).
+                // If no other subject remains, $sub2 returns null and only 1 student sits on this bench.
                 if (!$room['is_seminar'] && $placed < $totalStudents && $roomOccupied < $room['capacity'] && $sub1 !== null) {
                     $sub2 = $pickSubject($sub1, $activeSeat2Sub, null);
                     if ($sub2 !== null) {
@@ -539,52 +552,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         unset($room);
 
-        // Pass 2: Overflow seats
-        if ($placed < $totalStudents) {
-            foreach ($roomState as $rid => &$room) {
-                if ($placed >= $totalStudents) break;
-                if ($room['is_seminar']) continue;
-
-                $roomOccupied = 0;
-                foreach ($room['benches'] as $existingBench) {
-                    $roomOccupied += count($existingBench);
-                }
-
-                for ($b = 0; $b < $room['usable_benches']; $b++) {
-                    if ($placed >= $totalStudents || $roomOccupied >= $room['capacity']) break;
-                    $currentCount = isset($room['benches'][$b]) ? count($room['benches'][$b]) : 0;
-                    if ($currentCount >= 2) continue;
-
-                    $pickAny = null;
-                    $maxLeft = 0;
-                    foreach ($remaining as $cand => $left) {
-                        if ($left > $maxLeft) {
-                            $maxLeft = $left;
-                            $pickAny = $cand;
-                        }
-                    }
-                    if ($pickAny !== null) {
-                        $idxAny = $studentIndices[$pickAny]++;
-                        $stuObj = $studentQueues[$pickAny][$idxAny];
-                        $room['benches'][$b][] = [
-                            'subject'      => $pickAny,
-                            'student_no'   => $stuObj['student_no'],
-                            'register_no'  => $stuObj['register_no'],
-                            'student_name' => $stuObj['student_name'],
-                            'cohort'       => $stuObj['cohort']
-                        ];
-                        $remaining[$pickAny]--;
-                        $placed++;
-                        $roomOccupied++;
-                        $overflowWarningCount++;
-                    }
-                }
-            }
-            unset($room);
-        }
+        // Pass 2 (overflow onto same-subject benches) has been intentionally removed
+        // so that same-subject students are NEVER seated on the same bench.
 
         if ($placed < $totalStudents) {
-            go("Could not seat all students in room order without placing the same subject together. Placed $placed of $totalStudents. Add more rooms/chairs so same-subject students stay separated.", 'error', $examId);
+            go("Could not seat all students without placing the same subject together. Placed $placed of $totalStudents. Add more rooms/benches so every student of the same subject has a separate bench.", 'error', $examId);
         }
 
         $pdo->beginTransaction();
@@ -613,10 +585,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $pdo->rollBack();
             go('Could not save seating arrangement: ' . $e->getMessage(), 'error', $examId);
         }
-        $doneMsg = $overflowWarningCount > 0
-            ? "Seating arrangement generated for all $placed students in room order (note: $overflowWarningCount excess students of the largest subject had to share benches because the subject count exceeded available single-seat benches)."
-            : "Seating Arrangement";
-        go($doneMsg, 'success', $examId);
+        go("Seating arrangement generated for all $placed students (strictly no same-subject students on the same bench).", 'success', $examId);
     }
 }
 
@@ -860,7 +829,7 @@ function convertDesksToChairs() {
 
 <section class="card no-print">
 <h2>6. Generate Seating Arrangement</h2>
-<p class="muted">Fills Room 1 (Row 1 → Row 2 → Row 3) sequentially in Year → Department → Regular (IGW) followed immediately by Lateral (LIGW) → Ascending Roll order, keeping LIGW in the same room whenever seats remain vacant after IGW.</p>
+<p class="muted">Fills Room 1 (Row 1 → Row 2 → Row 3) sequentially in Year → Department → Regular (IGW) followed immediately by Lateral (LIGW) → Ascending Roll order. Same-subject students are never placed on the same bench (1 student per bench if only one subject remains).</p>
 <form method="post" onsubmit="return confirm('Generate or replace the seating arrangement for this examination?')">
 <input type="hidden" name="action" value="generate"><input type="hidden" name="exam_id" value="<?=h($selectedExam)?>">
 <button type="submit" <?=(!$subjects || !$rooms)?'disabled':''?>>Generate Seating Arrangement</button>
@@ -976,3 +945,4 @@ function convertDesksToChairs() {
 <p class="muted no-print">Upload a .csv or .xlsx student list for each subject code to assign seats with actual Register Numbers and Student Names.</p>
 </main>
 </body></html>
+```[cite: 4]
